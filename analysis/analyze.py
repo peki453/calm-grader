@@ -3609,5 +3609,364 @@ def main():
     )
 
 
+
+
+# ============================================================
+# EXTENDED VALIDATION FROM EXISTING PREDICTION CSVs ONLY
+# No provider/API calls or new model predictions are required.
+# Existing analysis outputs are retained unchanged.
+# ============================================================
+
+# Number of random selections per run and coverage.
+RANDOM_BASELINE_REPEATS = 300
+# Question-clustered bootstrap (not independent new observations).
+CLUSTER_BOOTSTRAP_REPEATS = 500
+# Group-level holdout: descriptive feasibility check, NOT an independent
+# prospective validation or evidence of deployment performance.
+HOLDOUT_FOLDS = 5
+HOLDOUT_TARGET_COVERAGE = 0.70
+ECE_SENSITIVITY_BINS = (5, 10, 15)
+
+
+def _percentile_ci(samples):
+    values = np.asarray(samples, dtype=float)
+    values = values[np.isfinite(values)]
+    if values.size < 20:
+        return (float('nan'), float('nan'))
+    return tuple(float(x) for x in np.percentile(values, [2.5, 97.5]))
+
+
+def _finite_mean(values):
+    values = np.asarray(values, dtype=float)
+    return float(np.mean(values)) if len(values) else float('nan')
+
+
+def _canonical_run(path):
+    df, info = load_prediction_file(path)
+    if df.empty:
+        return None
+    # Use probability dicts as authoritative, verify shape and finiteness.
+    parsed = [parse_probabilities(x) for x in df['probabilities']]
+    support = extract_score_support(parsed)
+    matrix = probability_matrix(parsed, support)
+    if not np.all(np.isfinite(matrix)) or np.any(matrix < 0):
+        raise ValueError(f'Invalid probability values in {path}')
+    if np.any(matrix.sum(axis=1) <= 0):
+        raise ValueError(f'Zero-sum probability row in {path}')
+    matrix = matrix / matrix.sum(axis=1, keepdims=True)
+    gold = df['human_score'].to_numpy(dtype=float)
+    aligned = align_gold_to_support(gold, support)
+    predicted = df['predicted_score'].to_numpy(dtype=float)
+    expected = matrix @ np.asarray(support, dtype=float)
+    # Compare to stored values, without quietly changing existing statistics.
+    disagreement = np.max(np.abs(expected - df['expected_score'].to_numpy(dtype=float)))
+    if disagreement > 1e-4:
+        print(f'  WARNING: stored expected_score differs from probabilities in {path.name}: max={disagreement:.5g}')
+    # Extended results use recomputed values for internal coherence.
+    entropy = -(np.where(matrix > 0, matrix * np.log(np.maximum(matrix, 1e-15)), 0)).sum(axis=1) / np.log(len(support))
+    ordered = np.sort(matrix, axis=1)
+    uncert = {
+        'entropy': entropy,
+        'max_uncertainty': 1 - matrix.max(axis=1),
+        'margin_uncertainty': 1 - (ordered[:, -1] - ordered[:, -2]),
+        'variance': (matrix * (np.asarray(support)[None, :] - expected[:, None]) ** 2).sum(axis=1),
+    }
+    correct = np.isclose(predicted, aligned).astype(float)
+    raw_err = np.abs(gold - expected)
+    map_err = np.abs(gold - predicted)
+    return dict(path=path, df=df, info=info, support=support, gold=gold,
+                aligned=aligned, predicted=predicted, expected=expected,
+                p=matrix, uncert=uncert, correct=correct,
+                error=raw_err, map_error=map_err,
+                score_range=max(support) - min(support),
+                items=df['item_id'].astype(str).to_numpy(),
+                ids=df['response_id'].astype(str).to_numpy())
+
+
+def _ranked_indices(scores, ids):
+    # Deterministic ordering for tied uncertainty estimates.
+    return np.lexsort((ids, scores))
+
+
+def _coverage_rows(run, measure, baseline_repeats, seed):
+    rng = np.random.default_rng(seed)
+    u = run['uncert'][measure]
+    ids = run['ids']
+    errors = run['error'] / run['score_range']
+    map_errors = run['map_error'] / run['score_range']
+    order = _ranked_indices(u, ids)
+    rows = []
+    for coverage in COVERAGES:
+        n = max(1, min(len(ids), int(round(coverage * len(ids)))))
+        chosen = order[:n]
+        random_means = np.asarray([_finite_mean(errors[rng.choice(len(ids), n, replace=False)])
+                                   for _ in range(baseline_repeats)])
+        random_low, random_high = _percentile_ci(random_means)
+        rows.append(dict(dataset=run['info']['dataset'], model=run['info']['model'],
+                         measure=measure, coverage=float(coverage), n_accepted=n,
+                         realized_coverage=n / len(ids),
+                         normalized_expected_mae=_finite_mean(errors[chosen]),
+                         normalized_map_mae=_finite_mean(map_errors[chosen]),
+                         aligned_accuracy=_finite_mean(run['correct'][chosen]),
+                         random_expected_mae_mean=_finite_mean(random_means),
+                         random_expected_mae_ci_low=random_low,
+                         random_expected_mae_ci_high=random_high,
+                         improvement_over_random=_finite_mean(random_means) - _finite_mean(errors[chosen])))
+    return pd.DataFrame(rows)
+
+
+def _cluster_sample_indices(run, rng):
+    items = run['items']
+    groups = np.unique(items)
+    sampled = rng.choice(groups, size=len(groups), replace=True)
+    # Keep each sampled question as an entire cluster.
+    memberships = {g: np.flatnonzero(items == g) for g in groups}
+    return np.concatenate([memberships[g] for g in sampled])
+
+
+def _cluster_bootstrap(run, seed):
+    rng = np.random.default_rng(seed)
+    u = run['uncert']['entropy']
+    gold = run['gold']
+    aligned = run['aligned']
+    pred = run['predicted']
+    errors = run['error']
+    correctly = run['correct']
+    binary_error = (1 - correctly).astype(int)
+    collected = {name: [] for name in ('accuracy', 'qwk', 'mae_expected',
+                                        'entropy_auroc', 'risk_at_50', 'risk_at_70',
+                                        'risk_at_100', 'risk_reduction_70_vs_100')}
+    for _ in range(CLUSTER_BOOTSTRAP_REPEATS):
+        idx = _cluster_sample_indices(run, rng)
+        g = aligned[idx]
+        p = pred[idx]
+        err = errors[idx]
+        local_u = u[idx]
+        collected['accuracy'].append(_finite_mean(correctly[idx]))
+        try:
+            qwk = cohen_kappa_score(g, p, weights='quadratic')
+        except ValueError:
+            qwk = np.nan
+        collected['qwk'].append(qwk)
+        collected['mae_expected'].append(_finite_mean(err))
+        eb = binary_error[idx]
+        collected['entropy_auroc'].append(roc_auc_score(eb, local_u) if len(np.unique(eb)) == 2 else np.nan)
+        order = np.argsort(local_u, kind='stable')
+        risks = {}
+        for coverage, key in ((0.50, 'risk_at_50'), (0.70, 'risk_at_70'), (1.0, 'risk_at_100')):
+            n = max(1, int(round(coverage * len(idx))))
+            risks[coverage] = _finite_mean(err[order[:n]]) / run['score_range']
+            collected[key].append(risks[coverage])
+        collected['risk_reduction_70_vs_100'].append(risks[1.0] - risks[0.70])
+    result = dict(dataset=run['info']['dataset'], model=run['info']['model'],
+                  n_question_clusters=len(np.unique(run['items'])),
+                  n_bootstrap=CLUSTER_BOOTSTRAP_REPEATS)
+    for key, values in collected.items():
+        result[f'{key}_cluster_ci_low'], result[f'{key}_cluster_ci_high'] = _percentile_ci(values)
+    return result
+
+
+def _ece_sensitivity(run):
+    rows = []
+    pmax = run['p'].max(axis=1)
+    for bins in ECE_SENSITIVITY_BINS:
+        # Explicitly include every probability, including exact bin edges.
+        index = np.minimum((pmax * bins).astype(int), bins - 1)
+        ece = 0.0
+        for b in range(bins):
+            mask = index == b
+            if np.any(mask):
+                ece += mask.mean() * abs(run['correct'][mask].mean() - pmax[mask].mean())
+        rows.append(dict(dataset=run['info']['dataset'], model=run['info']['model'],
+                         n_bins=bins, ece=float(ece)))
+    return rows
+
+
+def _alignment_report(run):
+    raw = run['gold']
+    aligned = run['aligned']
+    affected = ~np.isclose(raw, aligned)
+    half_step = np.asarray(run['support'], dtype=float)
+    distance = np.abs(raw[:, None] - half_step[None, :])
+    ties = (np.isclose(distance, distance.min(axis=1, keepdims=True))).sum(axis=1) > 1
+    return dict(dataset=run['info']['dataset'], model=run['info']['model'],
+                n=len(raw), n_changed=int(affected.sum()),
+                pct_changed=float(affected.mean()), n_equidistant_ties=int(ties.sum()),
+                mean_abs_alignment_change=float(np.abs(raw - aligned).mean()),
+                raw_exact_accuracy=float(np.isclose(raw, run['predicted']).mean()),
+                aligned_accuracy=float(run['correct'].mean()))
+
+
+def _group_holdout(run, seed):
+    # Group-level threshold transfer: threshold set on other question groups.
+    # This is exploratory, not truly independent external validation.
+    groups = np.unique(run['items'])
+    if len(groups) < 3:
+        return []
+    rng = np.random.default_rng(seed)
+    groups = rng.permutation(groups)
+    n_folds = min(HOLDOUT_FOLDS, len(groups))
+    rows = []
+    u = run['uncert']['entropy']
+    for i, held_groups in enumerate(np.array_split(groups, n_folds)):
+        train = ~np.isin(run['items'], held_groups)
+        test = ~train
+        if not train.any() or not test.any():
+            continue
+        # Estimate threshold solely from training questions.
+        threshold = float(np.quantile(u[train], HOLDOUT_TARGET_COVERAGE))
+        selected = test & (u <= threshold)
+        if not selected.any():
+            error = np.nan
+            accuracy = np.nan
+        else:
+            error = _finite_mean(run['error'][selected]) / run['score_range']
+            accuracy = _finite_mean(run['correct'][selected])
+        rows.append(dict(dataset=run['info']['dataset'], model=run['info']['model'],
+                         fold=i + 1, target_coverage=HOLDOUT_TARGET_COVERAGE,
+                         n_train=int(train.sum()), n_test=int(test.sum()),
+                         n_test_questions=len(held_groups),
+                         entropy_threshold=threshold,
+                         n_accepted=int(selected.sum()),
+                         achieved_coverage=float(selected.sum() / test.sum()),
+                         accepted_nmae=error,
+                         accepted_accuracy=accuracy,
+                         full_test_nmae=_finite_mean(run['error'][test]) / run['score_range']))
+    return rows
+
+
+def _pairwise_cluster_comparison(runs, seed):
+    rng = np.random.default_rng(seed)
+    rows = []
+    by_dataset = {}
+    for run in runs:
+        by_dataset.setdefault(run['info']['dataset'], []).append(run)
+    for dataset, group in by_dataset.items():
+        for a, b in combinations(group, 2):
+            da = pd.DataFrame(dict(id=a['ids'], item=a['items'], gold=a['gold'],
+                                   aligned=a['aligned'], pred_a=a['predicted'], err_a=a['error']))
+            db = pd.DataFrame(dict(id=b['ids'], gold_b=b['gold'], pred_b=b['predicted'], err_b=b['error']))
+            merged = da.merge(db, on='id', validate='one_to_one')
+            if merged.empty:
+                continue
+            if not np.allclose(merged.gold, merged.gold_b):
+                raise ValueError(f'Human scores differ for pair {dataset}: {a["info"]["model"]} / {b["info"]["model"]}')
+            valid = np.isclose(merged['pred_a'], merged['aligned']).astype(float)
+            valid_b = np.isclose(merged['pred_b'], merged['aligned']).astype(float)
+            err_a = merged.err_a.to_numpy()
+            err_b = merged.err_b.to_numpy()
+            questions = merged.item.astype(str).to_numpy()
+            unique = np.unique(questions)
+            members = {q: np.flatnonzero(questions == q) for q in unique}
+            acc_delta = []
+            mae_delta = []
+            for _ in range(CLUSTER_BOOTSTRAP_REPEATS):
+                sampled = rng.choice(unique, size=len(unique), replace=True)
+                idx = np.concatenate([members[q] for q in sampled])
+                acc_delta.append(_finite_mean(valid[idx] - valid_b[idx]))
+                mae_delta.append(_finite_mean(err_a[idx] - err_b[idx]))
+            acc_lo, acc_hi = _percentile_ci(acc_delta)
+            mae_lo, mae_hi = _percentile_ci(mae_delta)
+            rows.append(dict(dataset=dataset, model_a=a['info']['model'],
+                             model_b=b['info']['model'], n_common=len(merged),
+                             n_question_clusters=len(unique),
+                             accuracy_difference_a_minus_b=_finite_mean(valid - valid_b),
+                             accuracy_cluster_ci_low=acc_lo,
+                             accuracy_cluster_ci_high=acc_hi,
+                             expected_mae_difference_a_minus_b=_finite_mean(err_a - err_b),
+                             expected_mae_cluster_ci_low=mae_lo,
+                             expected_mae_cluster_ci_high=mae_hi))
+    return rows
+
+
+def _save_extra_figure(dataset, group):
+    fig, ax = plt.subplots(figsize=(8, 5.3))
+    for (model, measure), sub in group.groupby(['model', 'measure']):
+        if measure != 'entropy':
+            continue
+        sub = sub.sort_values('coverage')
+        ax.plot(100 * sub.coverage, sub.normalized_expected_mae, marker='o',
+                label=f'{model} (entropy)')
+        ax.plot(100 * sub.coverage, sub.random_expected_mae_mean,
+                linestyle='--', linewidth=1.3, label=f'{model} (random mean)')
+    ax.set_xlabel('Automatic grading coverage (%)')
+    ax.set_ylabel('Normalized expected-score MAE')
+    ax.set_title(f'Entropy selection vs. random selection — {dataset}')
+    ax.grid(alpha=0.25)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(GENERAL_FIGURE_DIR / f'07_entropy_vs_random_{safe_name(dataset)}.png', dpi=300)
+    fig.savefig(GENERAL_FIGURE_DIR / f'07_entropy_vs_random_{safe_name(dataset)}.pdf')
+    plt.close(fig)
+
+
+def extended_analysis():
+    print('\nRunning extended analysis using existing predictions only ...')
+    paths = sorted(BASE_DIR.glob(INPUT_GLOB))
+    runs = [r for p in paths if (r := _canonical_run(p)) is not None]
+    if not runs:
+        raise ValueError('No analyzable prediction CSVs found for extended analysis')
+    baseline_rows, comparisons, clustered, sensitivity, alignments, holdout = [], [], [], [], [], []
+    for ri, run in enumerate(runs):
+        dataset, model = run['info']['dataset'], run['info']['model']
+        print(f'  Extended: {dataset} / {model}')
+        sensitivity.extend(_ece_sensitivity(run))
+        alignments.append(_alignment_report(run))
+        clustered.append(_cluster_bootstrap(run, BOOTSTRAP_SEED + ri))
+        holdout.extend(_group_holdout(run, BOOTSTRAP_SEED + ri))
+        error_binary = (1 - run['correct']).astype(int)
+        for mi, measure in enumerate(UNCERTAINTY_COLUMNS):
+            tab = _coverage_rows(run, measure, RANDOM_BASELINE_REPEATS,
+                                 BOOTSTRAP_SEED + ri * 100 + mi)
+            baseline_rows.append(tab)
+            x, y = tab.coverage.to_numpy(), tab.normalized_expected_mae.to_numpy()
+            yr = tab.random_expected_mae_mean.to_numpy()
+            u = run['uncert'][measure]
+            auroc = roc_auc_score(error_binary, u) if len(np.unique(error_binary)) == 2 else np.nan
+            ap = average_precision_score(error_binary, u) if len(np.unique(error_binary)) == 2 else np.nan
+            preval = float(error_binary.mean())
+            comparisons.append(dict(dataset=dataset, model=model, measure=measure,
+                                    n=len(run['gold']), error_prevalence=preval,
+                                    auroc=auroc, average_precision=ap,
+                                    ap_minus_prevalence=ap - preval,
+                                    ap_lift=ap / preval if preval > 0 else np.nan,
+                                    normalized_aurc_50_100=float(np.trapezoid(y, x) / (x[-1] - x[0])),
+                                    random_aurc_50_100=float(np.trapezoid(yr, x) / (x[-1] - x[0])),
+                                    aurc_improvement_over_random=float(np.trapezoid(yr-y, x) / (x[-1] - x[0]))))
+    all_baselines = pd.concat(baseline_rows, ignore_index=True)
+    pair_cluster = _pairwise_cluster_comparison(runs, BOOTSTRAP_SEED)
+    outputs = {
+        '11_random_baseline_and_risk_coverage.csv': all_baselines,
+        '12_uncertainty_comparison_and_aurc.csv': pd.DataFrame(comparisons),
+        '13_question_cluster_bootstrap.csv': pd.DataFrame(clustered),
+        '14_ece_bin_sensitivity.csv': pd.DataFrame(sensitivity),
+        '15_gold_alignment_audit.csv': pd.DataFrame(alignments),
+        '16_question_holdout_thresholds_exploratory.csv': pd.DataFrame(holdout),
+        '17_pairwise_question_cluster_bootstrap.csv': pd.DataFrame(pair_cluster),
+    }
+    for filename, frame in outputs.items():
+        frame.to_csv(TABLE_DIR / filename, index=False)
+        print(f'    Saved {filename} ({len(frame)} rows)')
+    for dataset, frame in all_baselines.groupby('dataset'):
+        _save_extra_figure(dataset, frame)
+    (OUTPUT_DIR / 'EXTENDED_ANALYSIS_NOTES.txt').write_text(
+        'Extended analysis uses ONLY the existing prediction CSV files.\n'
+        'Tables 01-10 and original figures are retained from the original script.\n'
+        'Table 11: entropy and other uncertainty-based selection versus repeated random selection.\n'
+        'Table 12: uncertainty-measure comparisons, AP/prevalence, and 50-100% normalized AURC.\n'
+        'Table 13: question-cluster resampling intervals; clusters are item_id values.\n'
+        'Table 14: fixed-width ECE bin sensitivity (5, 10, 15 bins).\n'
+        'Table 15: Mohler label alignment counts and tie frequencies.\n'
+        'Table 16: exploratory group-heldout thresholds; NOT external validation.\n'
+        'Table 17: paired question-cluster bootstrap comparisons.\n'
+        'Question-level confidence intervals reflect the observed set of questions, not new cohorts.\n'
+        'Random baseline is Monte Carlo sampling at fixed accepted counts; intervals describe Monte Carlo variability, not sampling confidence intervals.\n'
+        'Selection risk is normalized expected-score absolute error; error-detection AUROC/AP use aligned exact MAP disagreement.\n'
+        'The original analysis and extended analysis may differ slightly if stored probability-derived columns disagree with recomputed quantities.\n'
+        'No new model requests, grading runs, or fine-tuning are performed.\n', encoding='utf-8')
+    print('Extended analysis complete. See analysis_results/tables/11-17 and figures/general/07_*')
+
+
 if __name__ == "__main__":
     main()
+    extended_analysis()
