@@ -42,10 +42,3 @@ DigiKlausur: gpt-6.1-terra vs grok-4.3 — accuracy difference A-B=0.118 (95% bo
 Mohler: claude-haiku-5-5 vs gpt-6.1-terra — accuracy difference A-B=-0.206 (95% bootstrap CI -0.227 to -0.188); expected-MAE difference A-B=0.480 (95% bootstrap CI 0.451 to 0.507).
 Mohler: claude-haiku-5-5 vs grok-4.3 — accuracy difference A-B=0.088 (95% bootstrap CI 0.073 to 0.103); expected-MAE difference A-B=-0.345 (95% bootstrap CI -0.370 to -0.321).
 Mohler: gpt-6.1-terra vs grok-4.3 — accuracy difference A-B=0.294 (95% bootstrap CI 0.275 to 0.313); expected-MAE difference A-B=-0.825 (95% bootstrap CI -0.857 to -0.793).
-
-Suggested Results-section structure:
-1. Predictive performance across models and datasets.
-2. Probabilistic calibration and over/under-confidence.
-3. Relationship between uncertainty and grading error.
-4. Selective grading / coverage-risk trade-off.
-5. Per-question variation and model disagreement.
