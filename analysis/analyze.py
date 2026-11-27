@@ -338,6 +338,76 @@ def probability_matrix(
 
 
 # ============================================================
+# CANONICAL PREDICTION QUANTITIES - SHARED ACROSS EVERY OUTPUT
+# ============================================================
+
+def canonicalize_prediction_columns(df, path):
+    """Recompute all derived columns from the supplied model distributions.
+
+    Preserve the model's MAP prediction unless it disagrees with the maximum
+    probability (ties are permitted). No API requests are made.
+    """
+    df = df.copy()
+    parsed = [parse_probabilities(x) for x in df["probabilities"]]
+    support = np.asarray(extract_score_support(parsed), dtype=float)
+    if len(support) < 2:
+        raise ValueError(f"Fewer than two score classes in {path.name}")
+    if len({frozenset(x) for x in parsed}) != 1:
+        raise ValueError(f"Inconsistent probability score supports in {path.name}")
+    matrix = probability_matrix(parsed, support)
+    if not np.isfinite(matrix).all() or np.any(matrix < 0):
+        raise ValueError(f"Invalid probability values in {path.name}")
+    totals = matrix.sum(axis=1)
+    if np.any(totals <= 0):
+        raise ValueError(f"Zero-sum probability row in {path.name}")
+    matrix = matrix / totals[:, None]
+
+    predicted = df["predicted_score"].to_numpy(dtype=float)
+    if not np.isfinite(predicted).all():
+        raise ValueError(f"Invalid MAP scores in {path.name}")
+    maxprobs = matrix.max(axis=1)
+    for i, value in enumerate(predicted):
+        matching = np.flatnonzero(np.isclose(support, value, atol=1e-10, rtol=0))
+        if not len(matching) or not np.isclose(
+            matrix[i, matching[0]], maxprobs[i], atol=1e-7, rtol=0
+        ):
+            raise ValueError(
+                f"MAP score inconsistent with distribution at "
+                f"{path.name}, response_id={df.iloc[i]['response_id']}"
+            )
+
+    expected = matrix @ support
+    entropy = -(np.where(matrix > 0, matrix * np.log(np.maximum(matrix, 1e-15)), 0)).sum(axis=1) / np.log(len(support))
+    sorted_p = np.sort(matrix, axis=1)
+    values = {
+        "expected_score": expected,
+        "max_probability": maxprobs,
+        "entropy": entropy,
+        "max_uncertainty": 1 - maxprobs,
+        "margin_uncertainty": 1 - (sorted_p[:, -1] - sorted_p[:, -2]),
+        "variance": (matrix * (support[None, :] - expected[:, None]) ** 2).sum(axis=1),
+        "absolute_error_map": np.abs(df["human_score"].to_numpy(dtype=float) - predicted),
+        "absolute_error_expected": np.abs(df["human_score"].to_numpy(dtype=float) - expected),
+    }
+    for key, new in values.items():
+        if key in df:
+            old = pd.to_numeric(df[key], errors="coerce").to_numpy(dtype=float)
+            differences = np.abs(old - new)
+            if np.any(~np.isfinite(old)) or np.any(differences > 1e-5):
+                print(f"  NOTE: canonicalized {key} from probabilities in {path.name} "
+                      f"(max difference={np.nanmax(differences):.6g})")
+        df[key] = new
+    # All downstream code parses this column, so make sure it reads the
+    # identical normalized probabilities rather than slightly different
+    # serialized values.
+    df["probabilities"] = [
+        json.dumps({str(float(k)): float(v) for k, v in zip(support, row)})
+        for row in matrix
+    ]
+    return df
+
+
+# ============================================================
 # DATA LOADING + DEDUPLICATION
 # ============================================================
 
@@ -504,6 +574,11 @@ def load_prediction_file(path):
         ]
     ).copy()
 
+    # One source of truth for ALL 17 tables and all figures.
+    # Predictions are not rerun: quantities are reconstructed from the
+    # model-emitted probability vectors and normalized exactly once.
+    successful = canonicalize_prediction_columns(successful, path)
+
     info = {
         "file":
             path.name,
@@ -595,6 +670,7 @@ def calibration_metrics(
 
     ece = 0.0
     calibration_rows = []
+    bin_indices = np.minimum((max_probability * bins).astype(int), bins - 1)
 
     for i in range(
         bins
@@ -602,16 +678,8 @@ def calibration_metrics(
         lower = edges[i]
         upper = edges[i + 1]
 
-        if i == 0:
-            mask = (
-                (max_probability >= lower)
-                & (max_probability <= upper)
-            )
-        else:
-            mask = (
-                (max_probability > lower)
-                & (max_probability <= upper)
-            )
+        # Canonical convention: [lower, upper), with 1.0 in last bin.
+        mask = bin_indices == i
 
         if not np.any(
             mask
@@ -873,15 +941,13 @@ def selective_metrics(
     support,
     uncertainty_column=PRIMARY_UNCERTAINTY
 ):
-    ordered = (
-        df.sort_values(
-            uncertainty_column,
-            ascending=True
-        )
-        .reset_index(
-            drop=True
-        )
+    # Same deterministic order as tables 11/12: uncertainty first,
+    # response_id as secondary key for tied values.
+    ordered_indices = _ranked_indices(
+        df[uncertainty_column].to_numpy(dtype=float),
+        df["response_id"].astype(str).to_numpy(),
     )
+    ordered = df.iloc[ordered_indices].reset_index(drop=True)
 
     rows = []
 
@@ -3231,6 +3297,7 @@ def main():
     )
 
     analyses = {}
+    canonical_runs = []
 
     summaries = []
     data_quality_rows = []
@@ -3263,6 +3330,7 @@ def main():
             df,
             info
         )
+        canonical_runs.append(_canonical_run(df, info, path))
 
         key = (
             info[
@@ -3573,6 +3641,12 @@ def main():
     )
 
     # ========================================================
+    # COMPARATIVE, CLUSTERED, CALIBRATION-SENSITIVITY AND
+    # QUESTION-HOLDOUT RESULTS: same canonical runs, one pipeline.
+    # ========================================================
+    generate_additional_tables(canonical_runs, summary_df, selective_all)
+
+    # ========================================================
     # FINISH
     # ========================================================
 
@@ -3581,7 +3655,7 @@ def main():
     )
 
     print(
-        "ANALYSIS COMPLETE"
+        "UNIFIED ANALYSIS COMPLETE"
     )
 
     print(
@@ -3612,9 +3686,8 @@ def main():
 
 
 # ============================================================
-# EXTENDED VALIDATION FROM EXISTING PREDICTION CSVs ONLY
+# AUXILIARY STATISTICS FROM THE SAME CANONICAL PREDICTIONS
 # No provider/API calls or new model predictions are required.
-# Existing analysis outputs are retained unchanged.
 # ============================================================
 
 # Number of random selections per run and coverage.
@@ -3641,8 +3714,7 @@ def _finite_mean(values):
     return float(np.mean(values)) if len(values) else float('nan')
 
 
-def _canonical_run(path):
-    df, info = load_prediction_file(path)
+def _canonical_run(df, info, path):
     if df.empty:
         return None
     # Use probability dicts as authoritative, verify shape and finiteness.
@@ -3658,7 +3730,7 @@ def _canonical_run(path):
     aligned = align_gold_to_support(gold, support)
     predicted = df['predicted_score'].to_numpy(dtype=float)
     expected = matrix @ np.asarray(support, dtype=float)
-    # Compare to stored values, without quietly changing existing statistics.
+    # All stored derived values have already been canonicalized.
     disagreement = np.max(np.abs(expected - df['expected_score'].to_numpy(dtype=float)))
     if disagreement > 1e-4:
         print(f'  WARNING: stored expected_score differs from probabilities in {path.name}: max={disagreement:.5g}')
@@ -3751,7 +3823,7 @@ def _cluster_bootstrap(run, seed):
         collected['mae_expected'].append(_finite_mean(err))
         eb = binary_error[idx]
         collected['entropy_auroc'].append(roc_auc_score(eb, local_u) if len(np.unique(eb)) == 2 else np.nan)
-        order = np.argsort(local_u, kind='stable')
+        order = _ranked_indices(local_u, run['ids'][idx])
         risks = {}
         for coverage, key in ((0.50, 'risk_at_50'), (0.70, 'risk_at_70'), (1.0, 'risk_at_100')):
             n = max(1, int(round(coverage * len(idx))))
@@ -3767,18 +3839,30 @@ def _cluster_bootstrap(run, seed):
 
 
 def _ece_sensitivity(run):
+    """ECE bin-count sensitivity using the EXACT same calculation as Table 01.
+
+    The canonical run's convenience matrix is intentionally not used here:
+    rebuilding/renormalizing it can move boundary probabilities by floating
+    point epsilon and put them in a different confidence bin.
+    """
+    df = run['df']
+    probability_dicts = [parse_probabilities(value) for value in df['probabilities']]
     rows = []
-    pmax = run['p'].max(axis=1)
     for bins in ECE_SENSITIVITY_BINS:
-        # Explicitly include every probability, including exact bin edges.
-        index = np.minimum((pmax * bins).astype(int), bins - 1)
-        ece = 0.0
-        for b in range(bins):
-            mask = index == b
-            if np.any(mask):
-                ece += mask.mean() * abs(run['correct'][mask].mean() - pmax[mask].mean())
-        rows.append(dict(dataset=run['info']['dataset'], model=run['info']['model'],
-                         n_bins=bins, ece=float(ece)))
+        metrics, _ = calibration_metrics(
+            y_true=run['gold'],
+            y_aligned=run['aligned'],
+            y_pred=run['predicted'],
+            probability_dicts=probability_dicts,
+            support=run['support'],
+            bins=bins,
+        )
+        rows.append(dict(
+            dataset=run['info']['dataset'],
+            model=run['info']['model'],
+            n_bins=bins,
+            ece=metrics['ece_aligned'],
+        ))
     return rows
 
 
@@ -3900,16 +3984,12 @@ def _save_extra_figure(dataset, group):
     plt.close(fig)
 
 
-def extended_analysis():
-    print('\nRunning extended analysis using existing predictions only ...')
-    paths = sorted(BASE_DIR.glob(INPUT_GLOB))
-    runs = [r for p in paths if (r := _canonical_run(p)) is not None]
-    if not runs:
-        raise ValueError('No analyzable prediction CSVs found for extended analysis')
+def generate_additional_tables(runs, summary_df, selective_all):
+    """Write 11--17 and supplemental figures from the SAME in-memory runs."""
     baseline_rows, comparisons, clustered, sensitivity, alignments, holdout = [], [], [], [], [], []
     for ri, run in enumerate(runs):
         dataset, model = run['info']['dataset'], run['info']['model']
-        print(f'  Extended: {dataset} / {model}')
+        print(f'  Analyzing comparison/cluster/holdout: {dataset} / {model}')
         sensitivity.extend(_ece_sensitivity(run))
         alignments.append(_alignment_report(run))
         clustered.append(_cluster_bootstrap(run, BOOTSTRAP_SEED + ri))
@@ -3949,24 +4029,29 @@ def extended_analysis():
         print(f'    Saved {filename} ({len(frame)} rows)')
     for dataset, frame in all_baselines.groupby('dataset'):
         _save_extra_figure(dataset, frame)
-    (OUTPUT_DIR / 'EXTENDED_ANALYSIS_NOTES.txt').write_text(
-        'Extended analysis uses ONLY the existing prediction CSV files.\n'
-        'Tables 01-10 and original figures are retained from the original script.\n'
-        'Table 11: entropy and other uncertainty-based selection versus repeated random selection.\n'
-        'Table 12: uncertainty-measure comparisons, AP/prevalence, and 50-100% normalized AURC.\n'
-        'Table 13: question-cluster resampling intervals; clusters are item_id values.\n'
-        'Table 14: fixed-width ECE bin sensitivity (5, 10, 15 bins).\n'
-        'Table 15: Mohler label alignment counts and tie frequencies.\n'
-        'Table 16: exploratory group-heldout thresholds; NOT external validation.\n'
-        'Table 17: paired question-cluster bootstrap comparisons.\n'
-        'Question-level confidence intervals reflect the observed set of questions, not new cohorts.\n'
-        'Random baseline is Monte Carlo sampling at fixed accepted counts; intervals describe Monte Carlo variability, not sampling confidence intervals.\n'
-        'Selection risk is normalized expected-score absolute error; error-detection AUROC/AP use aligned exact MAP disagreement.\n'
-        'The original analysis and extended analysis may differ slightly if stored probability-derived columns disagree with recomputed quantities.\n'
-        'No new model requests, grading runs, or fine-tuning are performed.\n', encoding='utf-8')
-    print('Extended analysis complete. See analysis_results/tables/11-17 and figures/general/07_*')
+    # Fail fast if outputs for the SAME measure disagree.
+    for run in runs:
+        dataset, model = run['info']['dataset'], run['info']['model']
+        a = selective_all.loc[(selective_all.dataset == dataset) & (selective_all.model == model)]
+        b = all_baselines.loc[(all_baselines.dataset == dataset) &
+                              (all_baselines.model == model) &
+                              (all_baselines.measure == PRIMARY_UNCERTAINTY)]
+        merged = a.merge(b, on='coverage', validate='one_to_one')
+        if len(merged) != len(COVERAGES):
+            raise AssertionError(f'Missing coverage results: {dataset}/{model}')
+        np.testing.assert_allclose(merged['normalized_mae_expected'],
+                                   merged['normalized_expected_mae'], rtol=0, atol=1e-10)
+        np.testing.assert_allclose(merged['accuracy_aligned'],
+                                   merged['aligned_accuracy'], rtol=0, atol=1e-10)
+        summary = summary_df.loc[(summary_df.dataset == dataset) & (summary_df.model == model)].iloc[0]
+        sensitivity_10 = next(x['ece'] for x in sensitivity
+                              if x['dataset'] == dataset and x['model'] == model and x['n_bins'] == ECE_BINS)
+        np.testing.assert_allclose(summary['ece_aligned'], sensitivity_10, atol=1e-12, rtol=0)
+        aurc = np.trapezoid(b.sort_values('coverage').normalized_expected_mae.to_numpy(),
+                            b.sort_values('coverage').coverage.to_numpy()) / 0.5
+        np.testing.assert_allclose(summary['aurc_normalized_expected_mae'], aurc, atol=1e-12, rtol=0)
+    print('All 17 CSV outputs, figures, and cross-table consistency checks completed.')
 
 
 if __name__ == "__main__":
     main()
-    extended_analysis()
